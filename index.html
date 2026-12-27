@@ -1,0 +1,1120 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Shooter</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@500;700&display=swap" rel="stylesheet">
+<style>
+  body {
+    margin: 0;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    align-items: center;
+    gap: 8px;
+    min-height: 100vh;
+    background: #111;
+  }
+
+  #stage {
+    position: relative;
+    width: 1024px;
+    height: 768px;
+    background: #00004d; /* darker navy blue */
+    user-select: none;      /* no text/image selection on click or double click */
+    -webkit-user-select: none;
+    overflow: hidden;
+  }
+
+  /* Barrel: 48x43, hinge (its own rotation pivot) at local (35, 31).
+     Placed so the hinge coincides with the stand hinge at page (1003, 724):
+       left = 1003 - 35 = 968
+       top  = 724 - 31 = 693
+     Behind the stand => lower z-index. */
+  #barrel {
+    position: absolute;
+    left: 968px;
+    top: 693px;
+    width: 48px;
+    height: 43px;
+    z-index: 1;
+    transform-origin: 35px 31px; /* rotate around the hinge */
+  }
+
+  /* Stand: 42x54, flush to the bottom-right corner:
+       left = 1024 - 42 = 982
+       top  = 768 - 54  = 714
+     Its hinge is at local (21, 10) => page (1003, 724). */
+  #stand {
+    position: absolute;
+    left: 982px;
+    top: 714px;
+    width: 42px;
+    height: 54px;
+    z-index: 2; /* in front of the barrel */
+  }
+
+  /* Charge bar: same width as the stage, sits below the blue rectangle. */
+  #chargebar {
+    width: 1024px;
+    height: 18px;
+    box-sizing: border-box;
+    background: #000022;
+    border: 1px solid #333;
+  }
+
+  #chargefill {
+    height: 100%;
+    width: 0%;
+    background: red;
+  }
+
+  /* Score readout below the charge bar. */
+  #scoretext {
+    width: 1024px;
+    text-align: center;
+    font-family: 'Orbitron', 'Segoe UI', sans-serif;
+    font-weight: 700;
+    font-size: 17px;
+    letter-spacing: 3px;
+    color: gold;
+  }
+
+  /* Legend above the stage: game behaviour + controls. Same font/size
+     as the score readout, in cyan. */
+  #legend {
+    width: 1024px;
+    text-align: left;
+    font-family: 'Orbitron', 'Segoe UI', sans-serif;
+    font-weight: 500;
+    font-size: 13.5px; /* 10% smaller than the previous 15px */
+    letter-spacing: 3px;
+    line-height: 1.8;
+    color: cyan;
+  }
+
+  /* Each legend line is a bullet point, left aligned, with a spacer gap
+     between points. */
+  #legend div::before { content: '\2022  '; }
+  #legend div + div { margin-top: 6px; }
+
+  /* GAME OVER sign: centered over the stage, hidden until the score
+     reaches -2000 and the gun blows up. */
+  #gameover {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 38%;
+    text-align: center;
+    font-family: 'Orbitron', 'Segoe UI', sans-serif;
+    font-weight: 700;
+    font-size: 72px;
+    letter-spacing: 10px;
+    color: red;
+    text-shadow: 0 0 24px rgba(255, 0, 0, 0.85);
+    z-index: 3;              /* above barrel (1) and stand (2) */
+    pointer-events: none;
+    display: none;           /* shown only on game over */
+  }
+
+  /* Yellow restart hint under the GAME OVER sign */
+  #restart {
+    margin-top: 18px;
+    font-size: 24px;
+    letter-spacing: 6px;
+    color: yellow;
+    text-shadow: 0 0 12px rgba(255, 255, 0, 0.7);
+  }
+
+  /* Canvas for bullets / particles / explosions.
+     z-index 0 = behind the barrel (1) and stand (2), so the gun body
+     covers particles flying over it.
+     pointer-events: none so mousemove/mousedown still reach the stage. */
+  #fx {
+    position: absolute;
+    left: 0;
+    top: 0;
+    z-index: 0;
+    pointer-events: none;
+  }
+</style>
+</head>
+<body>
+  <div id="legend">
+    <div>MOUSE: AIM &middot; HOLD LEFT BUTTON: BURST FIRE</div>
+    <div>SPACE (HOLD): CHARGE &middot; RELEASE: FIRE</div>
+    <div>S (HOLD): SHIELD ARC &middot; WORKS ONLY WHILE THE SCORE IS POSITIVE</div>
+  </div>
+  <div id="stage">
+    <img id="barrel" src="barrel.png" alt="" draggable="false">
+    <img id="stand" src="stand.png" alt="" draggable="false">
+    <canvas id="fx" width="1024" height="768"></canvas>
+    <div id="gameover">GAME OVER<div id="restart">R: RESTART</div></div>
+  </div>
+  <div id="chargebar"><div id="chargefill"></div></div>
+  <div id="scoretext">SCORE: 0</div>
+
+<script>
+  const stage  = document.getElementById('stage');
+  const barrel = document.getElementById('barrel');
+  const stand  = document.getElementById('stand');
+  const gameoverDiv = document.getElementById('gameover');
+
+  // Hinge point in page (stage) coordinates:
+  // stand top-left (982, 714) + stand-local hinge (21, 10)
+  const HINGE_X = 982 + 21; // 1003
+  const HINGE_Y = 714 + 10; // 724
+
+  const DEFAULT_DEG = 40; // barrel art direction offset (tuned: 40)
+
+  // Current aim angle (0..90, above horizontal), updated on every mousemove
+  let currentDeg = 45;
+
+  // Latest mouse position in stage coordinates (target for the fired bullet)
+  let lastMx = 0, lastMy = 0;
+
+  function aim(e) {
+    const rect = stage.getBoundingClientRect();
+    const mx = e.clientX - rect.left;
+    const my = e.clientY - rect.top;
+    lastMx = mx;
+    lastMy = my;
+
+    // Angle from horizontal (0 deg), pointing "up" positive.
+    // The barrel aims up-left, so measure dx leftward from the hinge:
+    // positive dx = mouse left of hinge, positive dy = mouse above hinge.
+    const dx = HINGE_X - mx;
+    const dy = HINGE_Y - my;
+
+    let deg = Math.atan2(dy, dx) * 180 / Math.PI;
+
+    // Clamp to 0..90: 0 = flat, 90 = vertical up
+    deg = Math.max(0, Math.min(90, deg));
+    currentDeg = deg;
+
+    // CSS rotation is clockwise-positive. To aim at `deg` above horizontal
+    // we rotate by (deg - DEFAULT_DEG), where DEFAULT_DEG compensates for
+    // the angle the art is drawn at.
+    barrel.style.transform = 'rotate(' + (deg - DEFAULT_DEG) + 'deg)';
+  }
+
+  stage.addEventListener('mousemove', aim);
+
+  // ---------------------------------------------------------------------
+  // Shooting: bullets, particle trails, explosions (canvas overlay)
+  // ---------------------------------------------------------------------
+  const fx  = document.getElementById('fx');
+  const ctx = fx.getContext('2d');
+
+  const BULLET_SPEED = 500;    // px per second at zero charge
+  const SPEED_MULT   = 5;      // full charge multiplier: max charge flies 5x faster
+  const BULLET_R     = 2.5;    // ~5 px wide circle
+  const TRAIL_LIFE   = 0.35;   // seconds a trail particle lives
+  const PROX_RADIUS  = 12;     // explode when within this many px of target
+  const GRAVITY      = 150;    // px/s^2 pulling explosion particles down
+
+  const bullets = [];  // {x, y, vx, vy, tx, ty, color, charge}  straight-line flight, no gravity
+  const trail   = [];  // {x, y, life, color}
+  const frags   = [];  // {x, y, vx, vy, life}  explosion particles, gravity-affected
+  const flashes = [];  // {x, y, life}  white circle, 0.1 s
+
+  // ---------------------------------------------------------------------
+  // Charge: hold SPACE to build charge, release to fire.
+  // Color goes linearly from red (charge 0) to bright yellow (charge 1).
+  // ---------------------------------------------------------------------
+  const chargeFill  = document.getElementById('chargefill');
+  const CHARGE_TIME = 0.75; // seconds of holding to reach full charge
+  const SHAKE_MAX   = 5;   // barrel hinge shake amplitude in pixels at full charge
+  const SHAKE_STAND = 2;   // stand left/right shake amplitude at full charge
+
+  // Recoil: on release the barrel kicks back along the gun axis, then settles.
+  const RECOIL_TIME = 0.15; // seconds for the whole kick
+  const RECOIL_DIST = 8;    // peak kickback distance in pixels
+  let recoilStart = -1;     // timestamp of the shot, -1 = idle
+
+  let charging = false;
+  let charge = 0;        // 0..1
+  let chargeStart = 0;   // timestamp of button press
+  let chargeLocked = false; // after an auto-fire: no new charge until space is released
+
+  // ---------------------------------------------------------------------
+  // Money: 1000 units, no bar on screen (just the economy behind the
+  // scenes). A burst (mouse) shot costs 1, a charged (space) shot costs
+  // a flat 10 regardless of charge. Regenerates at 38 units/second.
+  // ---------------------------------------------------------------------
+  const MAX_MONEY = 1000;
+  const REGEN_RATE = 38;            // units per second
+  const COST_MIN   = 1;             // burst shot cost
+  const COST_CHARGED = 10;          // charged shot cost (flat)
+  const AUTO_FIRE_PREVIEW = 10;     // previewed units at/below which charging
+                                    // auto-fires (keeps money >= 10 after the
+                                    // forced shot, so it is always affordable)
+  let money = MAX_MONEY;            // starts full
+
+  function chargeColor(c) {
+    // linear red -> bright yellow: red stays 255, green scales with charge
+    return 'rgb(255,' + Math.round(255 * c) + ',0)';
+  }
+
+  // Fire at charge level c: spend money, push the bullet, reset visuals.
+  // Assumes money >= COST_CHARGED and the barrel is aimed.
+  function fireShot(c) {
+    money -= COST_CHARGED;
+    score -= shotPointsCost({ burst: false, charge: c }); // charge%/20 points
+    updateScore();
+    const a = currentDeg * Math.PI / 180;
+    // speed scales linearly with charge: 1x at red, 5x at yellow
+    const spd = BULLET_SPEED * (1 + (SPEED_MULT - 1) * c);
+    bullets.push({
+      x: HINGE_X,
+      y: HINGE_Y,
+      vx: -Math.cos(a) * spd, // barrel aims up-left
+      vy: -Math.sin(a) * spd,
+      tx: lastMx, ty: lastMy,          // explode point = mouse location on release
+      color: chargeColor(c),
+      charge: c,
+      burst: false,                    // charged shot (space): score 110 - charge
+      deg: currentDeg                  // firing angle, for the tracer line
+    });
+    charge = 0;
+    chargeFill.style.width = '0%';
+    chargeFill.style.background = 'red';
+    stand.style.transform = ''; // stop shaking
+    recoilStart = performance.now(); // kick back along the gun angle
+  }
+
+  // Mouse button: while held, burst-fire minimum-charge shots at 10 per
+  // second until money runs out or the button is released.
+  const BURST_INTERVAL = 0.1;   // seconds between burst shots (10/s)
+  let bursting = false;
+  let burstTimer = 0;
+
+  // Lightweight shot: spends 1 money and kicks back, but leaves the
+  // charge bar / barrel shake untouched so space charging is unaffected.
+  function fireBurst() {
+    money -= COST_MIN;
+    score -= BURST_SHOT_COST; // every burst bullet costs 1 point
+    updateScore();
+    const a = currentDeg * Math.PI / 180;
+    bullets.push({
+      x: HINGE_X,
+      y: HINGE_Y,
+      vx: -Math.cos(a) * BULLET_SPEED, // barrel aims up-left
+      vy: -Math.sin(a) * BULLET_SPEED,
+      tx: lastMx, ty: lastMy,          // explode point = mouse location
+      color: chargeColor(0),
+      charge: 0,
+      burst: true                      // burst shot (mouse): flat 100 points
+    });
+    recoilStart = performance.now(); // kick back along the gun angle
+  }
+
+  stage.addEventListener('mousedown', (e) => {
+    if (e.button !== 0) return; // left button only
+    if (gameOver) return; // gun destroyed: no more firing
+    if (fieldOn) return; // force field up: the gun cannot fire
+    bursting = true;
+    burstTimer = 0; // first shot goes out immediately
+  });
+
+  // On window: releasing the button anywhere stops the burst.
+  window.addEventListener('mouseup', (e) => {
+    if (e.button !== 0) return;
+    bursting = false;
+  });
+
+  // Space key: hold to charge the shot, release to fire it.
+  window.addEventListener('keydown', (e) => {
+    if (e.code !== 'Space' || e.repeat) return;
+    e.preventDefault(); // stop the page from scrolling
+    if (chargeLocked) return; // auto-fired this hold: release first
+    if (gameOver) return; // gun destroyed: no more firing
+    if (fieldOn) return; // force field up: the gun cannot fire
+    if (money < COST_MIN) return; // not even enough for a small shot
+    charging = true;
+    chargeStart = performance.now();
+    if (recoilStart >= 0) { // new charge cancels any leftover recoil
+      recoilStart = -1;
+      barrel.style.transform = 'rotate(' + (currentDeg - DEFAULT_DEG) + 'deg)';
+    }
+  });
+
+  // On window: releasing space anywhere still fires the shot.
+  window.addEventListener('keyup', (e) => {
+    if (e.code !== 'Space') return;
+    if (chargeLocked) { // auto-fired during this hold: release just unlocks
+      chargeLocked = false;
+      return;
+    }
+    if (!charging) return;
+    charging = false;
+    if (money >= COST_CHARGED) {
+      fireShot(charge);
+    } else {
+      // not enough money: no shot, nothing spent, charge just resets
+      charge = 0;
+      chargeFill.style.width = '0%';
+      chargeFill.style.background = 'red';
+      stand.style.transform = ''; // stop shaking (no recoil without a shot)
+    }
+  });
+
+  // ---------------------------------------------------------------------
+  // Force field: hold S to raise a yellow arc dome above the gun. It
+  // stays up while S is held and vanishes when the key is released.
+  // ---------------------------------------------------------------------
+  const FIELD_R = 60;          // dome radius around the gun hinge
+  const FIELD_DRAIN = 10;      // score points drained per second while raised
+  let fieldOn = false;         // true while S is held
+
+  window.addEventListener('keydown', (e) => {
+    if (e.code !== 'KeyS' || e.repeat) return;
+    if (gameOver) return; // gun destroyed: no shield
+    if (score <= 0) return; // shield needs a positive score
+    fieldOn = true;
+    // the gun cannot fire while the field is up: stop anything in progress
+    bursting = false;
+    if (charging) {
+      charging = false;
+      charge = 0;
+      chargeFill.style.width = '0%';
+    }
+  });
+  window.addEventListener('keyup', (e) => {
+    if (e.code !== 'KeyS') return;
+    fieldOn = false;
+  });
+
+  // ---------------------------------------------------------------------
+  // Saucer enemy: saucer.png (86x41), drawn on the fx canvas.
+  // Phase 1 ("enter"): flies in from the top-left corner straight right.
+  // Phase 2 ("wander"): a random point on the screen is chosen as a
+  // waypoint; the saucer gradually steers its heading to fly toward that
+  // point. Once it arrives, the next random point is picked.
+  // A bullet destroys it if the saucer's 15 px wide hit circle (radius 7.5
+  // around its middle) touches the explosion's white circle. On death: 100 particles that twinkle
+  // and shimmer in various colors while fading out. A destroyed saucer's
+  // slot re-enters from the top-left corner 1.5 s later.
+  // Waves: kills 0-4 -> 1 saucer; kills 5-9 -> 2 saucers (speed resets
+  // to base at kill 5); kills >= 10 -> 3 saucers with the speed locked
+  // at base * 1.5^5. Speed still rises x1.5 per kill within each phase.
+  // ---------------------------------------------------------------------
+  const SAUCER_W = 86, SAUCER_H = 41;
+  const SAUCER_HIT_R = 7.5;     // hit area: 15 px wide circle around the middle
+  const SAUCER_SPEED       = 80;   // base px per second (first saucer)
+  const SAUCER_SPEED_MULT  = 1.5;  // speed multiplier gained per kill
+  const SAUCER_RESPAWN_DELAY = 1.5; // s between a kill and the next saucer
+  const SAUCER_TURN_RATE = 2.5; // max rad/s the heading may steer (smooth turns)
+  const SAUCER_ENTER_X = 200;   // center x where the straight-right entrance ends
+  const saucerImg = new Image();
+  saucerImg.src = 'saucer.png';
+
+  // ---------------------------------------------------------------------
+  // Saucer bombs: every bombInterval seconds a living saucer lobs a
+  // bomb at the gun. The bomb is a 10 px red circle flying a ballistic
+  // arc (gravity GRAVITY pulls it down). The saucer solves the launch
+  // geometry: it picks an elevation and computes the exact speed that
+  // lands the bomb on the gun hinge, keeping the speed within
+  // 0..BOMB_SPEED_MAX pixels per frame (60 fps). No gun damage yet.
+  // ---------------------------------------------------------------------
+  const BOMB_R = 5;             // bomb: 10 px wide red circle
+  const BOMB_INTERVAL_START = 10; // seconds between bombs; fresh saucer starts here
+  const BOMB_INTERVAL_MIN = 3;    // interval floor: never drops below this
+  const BOMB_SPEED_MAX = 5;     // launch speed cap, px per frame (60 fps = 300 px/s)
+  const bombs = [];             // {x, y, vx, vy} bombs in ballistic flight
+
+  // Solve a launch velocity from (sx, sy) that lands on the gun hinge.
+  // Elevation is swept 45..80 deg; at each angle the exact hitting speed
+  // is s = sqrt(g*dx^2 / (2*cos^2(t)*(dy + |dx|*tan(t)))). Steeper lob =
+  // slower shot, so the first angle whose speed fits the cap wins; at 80
+  // deg the exact-hit speed is used even if it exceeds the cap (hitting
+  // the gun matters more than the cap).
+  function solveBomb(sx, sy) {
+    const dx = HINGE_X - sx;
+    const dy = HINGE_Y - sy;    // positive: gun below the saucer
+    const dir = dx >= 0 ? 1 : -1; // throw toward the gun horizontally
+    for (let deg = 45; deg <= 80; deg += 5) {
+      const th = deg * Math.PI / 180;
+      const denom = 2 * Math.cos(th) * Math.cos(th) *
+                    (dy + Math.abs(dx) * Math.tan(th));
+      if (denom <= 0) continue; // this angle cannot reach from here
+      const v = Math.sqrt(GRAVITY * dx * dx / denom); // px/s, exact hit
+      if (v / 60 <= BOMB_SPEED_MAX || deg === 80) {
+        return { vx: dir * Math.cos(th) * v, vy: -Math.sin(th) * v }; // up = -y
+      }
+    }
+    // fallback: target unreachable within the cap - straight-up lob
+    return { vx: 0, vy: -BOMB_SPEED_MAX * 60 };
+  }
+
+  function fireBomb(s) {
+    const v = solveBomb(s.x, s.y);
+    bombs.push({ x: s.x, y: s.y, vx: v.vx, vy: v.vy });
+    // every launch shortens this saucer's interval by 1 s, floor 3 s
+    s.bombInterval = Math.max(BOMB_INTERVAL_MIN, s.bombInterval - 1);
+  }
+
+  const saucers = [];           // active saucers (1 -> 2 -> 3 as waves grow)
+  let saucerKills = 0;          // how many saucers have been destroyed
+
+  // Score: a burst (mouse) kill is worth a flat 100 points. A charged
+  // (space) kill is worth 110 - charge percent: the pricier the shot, the
+  // smaller the reward (110 at zero charge down to 10 at full charge).
+  // Firing costs points too: every burst shot deducts 1, every charged
+  // shot deducts charge%/20 (0-5). Shooting a bomb down pays nothing. A
+  // bomb that hits the gun costs 500 points. The score can go below 0.
+  // (Note: some of these costs are not listed in the on-screen legend,
+  // but the mechanics stay active in the game.)
+  const scoreText = document.getElementById('scoretext');
+  const BURST_KILL_POINTS = 100;
+  const CHARGED_KILL_BASE = 110;   // points at charge 0
+  const BURST_SHOT_COST = 1;       // points deducted per burst shot
+  let score = 0;
+
+  function killPoints(b) {
+    if (b.burst) return BURST_KILL_POINTS;
+    return CHARGED_KILL_BASE - Math.round(b.charge * 100); // 110 -> 10
+  }
+
+  // shot point cost: burst = 1; charged = charge%/20 (charge 0..1 -> 0..5)
+  function shotPointsCost(b) {
+    return b.burst ? BURST_SHOT_COST : Math.round(b.charge * 100) / 20;
+  }
+
+  function updateScore() {
+    // score can be fractional (shot costs, shield drain) and negative
+    scoreText.textContent = 'SCORE: ' + (Number.isInteger(score) ? score : score.toFixed(1));
+  }
+
+  const sparks = []; // {x, y, vx, vy, life, max, hue, twSpeed, twPhase} saucer death particles
+  const SPARK_GRAVITY = GRAVITY * 0.3; // light downward pull on death particles
+
+  function waveSize() {
+    if (saucerKills >= 10) return 3;
+    if (saucerKills >= 5)  return 2;
+    return 1;
+  }
+
+  // Speed rises x1.5 per kill, but resets to base at kill 5 and is locked
+  // at base * 1.5^5 from kill 10 onward.
+  function saucerSpeed() {
+    const e = saucerKills < 5 ? saucerKills : Math.min(saucerKills - 5, 5);
+    return SAUCER_SPEED * Math.pow(SAUCER_SPEED_MULT, e);
+  }
+
+  function makeSaucer() {
+    return {
+      x: -SAUCER_W / 2,          // starts just off the top-left corner
+      y: SAUCER_H / 2 + 4,
+      vx: 1,                     // direction unit vector (enter: straight right)
+      vy: 0,
+      alive: true,
+      mode: 'enter',             // 'enter' | 'wander'
+      heading: 0,                // heading angle (rad); 0 = straight right
+      wpX: 0, wpY: 0,            // current waypoint the saucer steers toward
+      respawnTimer: 0,           // counts down to this slot's next entrance
+      bombTimer: BOMB_INTERVAL_START, // counts down to this saucer's next bomb
+      bombInterval: BOMB_INTERVAL_START // own reload interval; shrinks 1 s per launch, resets on entry
+    };
+  }
+
+  function respawnSaucer(s) {
+    s.x = -SAUCER_W / 2;         // just off the top-left corner again
+    s.y = SAUCER_H / 2 + 4;
+    s.vx = 1;                    // phase 1: straight right
+    s.vy = 0;
+    s.alive = true;
+    s.mode = 'enter';
+    s.heading = 0;
+    // entering again: bomb reload starts fresh at 10 s
+    s.bombTimer = BOMB_INTERVAL_START;
+    s.bombInterval = BOMB_INTERVAL_START;
+  }
+
+  function pickWaypoint(s) {
+    const mx = SAUCER_W / 2, my = SAUCER_H / 2;
+    s.wpX = mx + Math.random() * (fx.width  - 2 * mx);
+    s.wpY = my + Math.random() * (fx.height - 2 * my);
+  }
+
+  function updateSaucer(s, dt) {
+    if (!s.alive) {
+      // game over: nothing ever re-enters after the saucers have fled
+      if (gameOver) return;
+      // wait out the respawn delay, then this slot's next saucer enters
+      if (s.respawnTimer > 0) {
+        s.respawnTimer -= dt;
+        if (s.respawnTimer <= 0) respawnSaucer(s);
+      }
+      return;
+    }
+    // game over finale: straight down to the ground, then sit
+    if (s.mode === 'land') {
+      // descend to the ground at a calm landing speed
+      s.y += 90 * dt;
+      const groundY = fx.height - SAUCER_H / 2 - 2;
+      if (s.y >= groundY) {
+        s.y = groundY;
+        s.mode = 'landed'; // parked on the ground for good
+      }
+      return;
+    }
+    if (s.mode === 'landed') return;
+    // bomb cooldown: lob a bomb at the gun every s.bombInterval seconds
+    // (shrinks 1 s per launch, floor 3 s, resets to 10 s on entry)
+    s.bombTimer -= dt;
+    if (s.bombTimer <= 0) {
+      fireBomb(s);
+      s.bombTimer = s.bombInterval;
+    }
+    const speed = saucerSpeed();
+    if (s.mode === 'enter') {
+      s.x += speed * dt;
+      if (s.x >= SAUCER_ENTER_X) {
+        s.mode = 'wander';
+        s.heading = 0;           // pick up smoothly from straight-right entrance
+        pickWaypoint(s);
+      }
+      return;
+    }
+    // wander: fly toward the waypoint, turning gradually (limited turn
+    // rate); when close enough, choose the next random point
+    const desired = Math.atan2(s.wpY - s.y, s.wpX - s.x);
+    let diff = desired - s.heading;
+    while (diff >  Math.PI) diff -= Math.PI * 2;
+    while (diff < -Math.PI) diff += Math.PI * 2;
+    const maxTurn = SAUCER_TURN_RATE * dt;
+    s.heading += Math.max(-maxTurn, Math.min(maxTurn, diff));
+    s.vx = Math.cos(s.heading);
+    s.vy = Math.sin(s.heading);
+    s.x += s.vx * speed * dt;
+    s.y += s.vy * speed * dt;
+    if (Math.hypot(s.wpX - s.x, s.wpY - s.y) < 40) pickWaypoint(s);
+    // bounce off the stage edges; after a bounce keep steering from the
+    // reflected heading so the turn stays smooth
+    const mx = SAUCER_W / 2, my = SAUCER_H / 2;
+    let bounced = false;
+    if (s.x < mx)            { s.x = mx;            s.vx =  Math.abs(s.vx); bounced = true; }
+    if (s.x > fx.width - mx) { s.x = fx.width - mx; s.vx = -Math.abs(s.vx); bounced = true; }
+    if (s.y < my)            { s.y = my;            s.vy =  Math.abs(s.vy); bounced = true; }
+    if (s.y > fx.height - my){ s.y = fx.height - my;s.vy = -Math.abs(s.vy); bounced = true; }
+    if (bounced) s.heading = Math.atan2(s.vy, s.vx);
+  }
+
+  function updateSaucers(dt) {
+    // grow the wave immediately when the kill count crosses 5 or 10
+    // (never after game over: no fresh saucers enter)
+    if (!gameOver) {
+      while (saucers.length < waveSize()) saucers.push(makeSaucer());
+    }
+    for (const s of saucers) updateSaucer(s, dt);
+  }
+
+  function killSaucer(s) {
+    s.alive = false;
+    s.respawnTimer = SAUCER_RESPAWN_DELAY; // this slot re-enters after a pause
+    saucerKills++;
+    // blue flash at the saucer's middle point
+    flashes.push({ x: s.x, y: s.y, r: 50, life: 0.15, max: 0.15, color: '#0088ff' });
+    for (let i = 0; i < 100; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const s2 = 20 + Math.random() * 70; // gentle drift
+      const l = 10 + Math.random() * 5; // fade lifetime ~2x longer again
+      sparks.push({
+        x: s.x, y: s.y,
+        vx: Math.cos(a) * s2,
+        vy: Math.sin(a) * s2,
+        life: l, max: l,
+        // per-particle twinkle: random base hue + own flicker speed/phase
+        hue: Math.random() * 360,
+        twSpeed: 6 + Math.random() * 10,   // rad/s of the shimmer oscillation
+        twPhase: Math.random() * Math.PI * 2
+      });
+    }
+  }
+
+  // Charge scales the explosion: bigger charge -> bigger white circle,
+  // more particles. c = charge level 0..1. `color` optionally tints the
+  // flash circle (default white); `fragColors` optionally tints the
+  // particles (default orange) - an array picks a random shade per
+  // particle for a fiery, varied look. `scale` multiplies the whole
+  // blast (flash radius, particle count, throw speed) - bombs use 3.
+  const FRAG_RED = ['#ff0000', '#ff2200', '#ff4400', '#dd1100'];   // fiery reds
+  const FRAG_GREEN = ['#00ff00', '#33ff00', '#66ff00', '#11dd00']; // fiery greens
+  const FRAG_YELLOW = ['#ffff00', '#ffee00', '#ffff66', '#dddd00']; // shield-hit yellows
+  function explode(x, y, c, color, fragColors, scale) {
+    const k = scale || 1;
+    const flashR = (16 + 46 * c) * k;              // 16 px -> 62 px, x scale
+    flashes.push({ x, y, r: flashR, life: 0.1, max: 0.1, color: color });
+    const n = Math.round((30 + Math.round(120 * c)) * k); // 30 -> 150, x scale
+    for (let i = 0; i < n; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const s = (40 + Math.random() * 80) * k;
+      frags.push({
+        x, y,
+        vx: Math.cos(a) * s,
+        vy: Math.sin(a) * s,
+        life: 0.8 + Math.random() * 0.5,
+        color: fragColors
+          ? fragColors[Math.floor(Math.random() * fragColors.length)]
+          : undefined
+      });
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // Game over: when the score reaches -2000 the gun blows up. The GAME
+  // OVER sign appears, every saucer lands on the ground right away, and
+  // the gun itself
+  // detonates in four staggered blasts - blue, then green, then yellow,
+  // finally red - each 0.5 s after the previous, throwing huge fragments
+  // that live for a very long time.
+  // ---------------------------------------------------------------------
+  const GAME_OVER_SCORE = -2000;
+  const GO_BLAST_GAP = 0.5; // seconds between the staggered gun blasts
+  const FRAG_BLUE = ['#0088ff', '#00aaff', '#3399ff', '#0066dd'];
+  const GO_BLASTS = [
+    { flash: '#00aaff', frags: FRAG_BLUE },   // 1. blue
+    { flash: '#33ff00', frags: FRAG_GREEN },  // 2. green
+    { flash: '#ffff00', frags: FRAG_YELLOW }, // 3. yellow
+    { flash: '#ff0000', frags: FRAG_RED }     // 4. red
+  ];
+  let gameOver = false;
+  let goBlastIdx = 0;      // which of the four blasts comes next
+  let goBlastTimer = 0;    // countdown to the next blast
+
+  function gunBlast(blast) {
+    // one huge staggered detonation at the gun hinge
+    flashes.push({ x: HINGE_X, y: HINGE_Y, r: 130, life: 0.25, max: 0.25, color: blast.flash });
+    for (let i = 0; i < 150; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const sp = 40 + Math.random() * 220;
+      const l = 8 + Math.random() * 8; // 8-16 s: debris lives very long
+      frags.push({
+        x: HINGE_X, y: HINGE_Y,
+        vx: Math.cos(a) * sp,
+        vy: Math.sin(a) * sp - 60,   // slight upward kick
+        life: l,
+        r: 4 + Math.random() * 5,    // huge chunks (normal frags are 2 px)
+        g: GRAVITY * 0.15,           // light gravity so they stay on screen
+        color: blast.frags[Math.floor(Math.random() * blast.frags.length)]
+      });
+    }
+  }
+
+  function startGameOver() {
+    gameOver = true;
+    gameoverDiv.style.display = 'block'; // the sign is seen
+    // stop everything the gun was doing
+    bursting = false;
+    charging = false;
+    charge = 0;
+    chargeFill.style.width = '0%';
+    chargeFill.style.background = 'red';
+    stand.style.transform = '';
+    fieldOn = false;
+    bombs.length = 0; // the gun is gone: bombs in flight vanish
+    // the gun itself blows up: hide the barrel and stand art
+    barrel.style.display = 'none';
+    stand.style.display = 'none';
+    // all living saucers immediately start landing on the ground
+    // (the bottom edge of the stage) and stay parked there
+    for (const s of saucers) {
+      if (s.alive) s.mode = 'land';
+    }
+    // stagger the four blasts: first one immediately, rest 0.5 s apart
+    goBlastIdx = 0;
+    goBlastTimer = 0;
+  }
+
+  let last = performance.now();
+  function frame(now) {
+    const dt = Math.min((now - last) / 1000, 0.05);
+    last = now;
+
+    // money regenerates slowly toward max
+    if (money < MAX_MONEY) {
+      money = Math.min(MAX_MONEY, money + REGEN_RATE * dt);
+    }
+
+    // the raised force field drains the score: 10 points per second, and it
+    // collapses the moment the score drops below 0
+    if (fieldOn) {
+      score -= FIELD_DRAIN * dt;
+      updateScore();
+      if (score <= 0) {
+        fieldOn = false; // score not positive anymore: shield collapses
+      }
+    }
+
+    // charging: grow charge 0 -> 1 while space is held, update the bar,
+    // and shake the hinge position (left/right/up/down) with amplitude
+    // 0 (red) -> SHAKE_MAX (yellow) pixels
+    if (charging) {
+      charge = Math.min(1, (now - chargeStart) / (CHARGE_TIME * 1000));
+      // auto-fire check: if the pending shot would leave too little money,
+      // stop charging and fire immediately
+      const preview = money - COST_CHARGED;
+      if (preview <= AUTO_FIRE_PREVIEW) {
+        // near empty: stop charging, fire immediately, lock until release
+        charging = false;
+        chargeLocked = true;
+        fireShot(charge); // resets charge/bar/shake + recoil
+      } else {
+        chargeFill.style.width = (charge * 100) + '%';
+        chargeFill.style.background = chargeColor(charge);
+        const amp = SHAKE_MAX * charge;
+        const sx = (Math.random() * 2 - 1) * amp;
+        const sy = (Math.random() * 2 - 1) * amp;
+        barrel.style.transform = 'translate(' + sx + 'px,' + sy + 'px) rotate(' + (currentDeg - DEFAULT_DEG) + 'deg)';
+        // stand: left/right only, 0 -> SHAKE_STAND px with charge
+        const sax = (Math.random() * 2 - 1) * SHAKE_STAND * charge;
+        stand.style.transform = 'translate(' + sax + 'px, 0)';
+      }
+    }
+
+    // mouse burst: fire a minimum-charge shot every 0.1 s while held
+    if (bursting) {
+      burstTimer -= dt;
+      while (bursting && burstTimer <= 0) {
+        if (money >= COST_MIN) {
+          fireBurst();
+          burstTimer += BURST_INTERVAL;
+        } else {
+          bursting = false; // money hit 0: burst stops
+          break;
+        }
+      }
+    }
+
+    // recoil: right after a shot the barrel slides backward along its own
+    // axis (opposite the fire direction), peaks halfway, then settles back
+    if (recoilStart >= 0) {
+      const p = (now - recoilStart) / (RECOIL_TIME * 1000);
+      if (p >= 1) {
+        recoilStart = -1;
+        barrel.style.transform = 'rotate(' + (currentDeg - DEFAULT_DEG) + 'deg)';
+      } else {
+        const a = currentDeg * Math.PI / 180;
+        const d = RECOIL_DIST * Math.sin(Math.PI * p); // out and back
+        // firing direction is (-cos a, -sin a) (up-left), so kickback is the opposite
+        const rx = Math.cos(a) * d;
+        const ry = Math.sin(a) * d;
+        barrel.style.transform = 'translate(' + rx + 'px,' + ry + 'px) rotate(' + (currentDeg - DEFAULT_DEG) + 'deg)';
+      }
+    }
+
+    // bullets: straight lines, leave a trail, explode near target
+    for (let i = bullets.length - 1; i >= 0; i--) {
+      const b = bullets[i];
+      const px = b.x, py = b.y; // position last frame
+      b.x += b.vx * dt;
+      b.y += b.vy * dt;
+      trail.push({ x: b.x, y: b.y, life: TRAIL_LIFE, color: b.color });
+
+      // distance from target to the segment this bullet traveled this frame,
+      // so a fast (heavily charged) bullet can't tunnel through the window
+      const sx = b.x - px, sy = b.y - py;
+      const rx = b.tx - px, ry = b.ty - py;
+      const seg2 = sx * sx + sy * sy;
+      const t = seg2 > 0 ? Math.max(0, Math.min(1, (rx * sx + ry * sy) / seg2)) : 0;
+      const cx = px + t * sx, cy = py + t * sy; // closest point on the segment
+
+      // bombs are only destroyed by a bullet's EXPLOSION, never by passing
+      // close to the bullet itself: a bomb blows up only when it sits inside
+      // the blast circle of a bullet that detonated at its aim point
+      if (Math.hypot(b.tx - cx, b.ty - cy) < PROX_RADIUS) {
+        // saucer dies if its 15 px wide hit circle (radius 7.5 around its
+        // middle point) touches the explosion's white circle (same radius
+        // explode() draws: 16 + 46 * charge)
+        const flashR = 16 + 46 * b.charge;
+        const pts = killPoints(b); // each saucer caught in the blast pays out
+        let killed = false;
+        for (const s of saucers) {
+          if (s.alive && Math.hypot(s.x - cx, s.y - cy) <= flashR + SAUCER_HIT_R) {
+            score += pts;
+            killed = true;
+            killSaucer(s);
+          }
+        }
+        // bombs inside the explosion circle blow up too - this is the
+        // ONLY way a bullet destroys a bomb, and it pays no points
+        for (let j = bombs.length - 1; j >= 0; j--) {
+          const bomb = bombs[j];
+          if (Math.hypot(bomb.x - cx, bomb.y - cy) <= flashR + BOMB_R) {
+            bombs.splice(j, 1);
+            explode(bomb.x, bomb.y, 0.5, '#ff3300', FRAG_RED, 3);
+          }
+        }
+        if (killed) updateScore(); // saucers and/or bombs paid out
+        explode(cx, cy, b.charge);
+        bullets.splice(i, 1);
+        continue;
+      }
+      // flew off the stage without reaching the target: drop it
+      if (b.x < -20 || b.y < -20 || b.x > fx.width + 20 || b.y > fx.height + 20) {
+        bullets.splice(i, 1);
+      }
+    }
+
+    // bombs: ballistic flight, gravity pulls them down; they leave a faint
+    // red trail so the arc is visible. They pop on the gun, are destroyed
+    // by the shield while it is up, or are dropped once they fly off the
+    // bottom / sides (gravity never brings them back from there). A bomb
+    // that leaves through the TOP (fast up-lobs) stays alive: it arcs back
+    // down, and while it is off screen a small red marker is pinned to the
+    // top edge (see draw).
+    for (let i = bombs.length - 1; i >= 0; i--) {
+      const b = bombs[i];
+      b.vy += GRAVITY * dt;
+      b.x += b.vx * dt;
+      b.y += b.vy * dt;
+      const offTop = b.y < -BOMB_R; // above the stage, will fall back
+      if (!offTop) {
+        trail.push({ x: b.x, y: b.y, life: TRAIL_LIFE, color: 'red' });
+      }
+      // shield hit: while the force field is up, a bomb touching the dome
+      // (upper half around the hinge) is destroyed in a bright yellow blast
+      // and the score is untouched
+      if (fieldOn && b.y <= HINGE_Y &&
+          Math.hypot(b.x - HINGE_X, b.y - HINGE_Y) <= FIELD_R + BOMB_R) {
+        bombs.splice(i, 1);
+        explode(b.x, b.y, 0.5, '#ffff00', FRAG_YELLOW, 3);
+        continue;
+      }
+      if (Math.hypot(b.x - HINGE_X, b.y - HINGE_Y) <= BOMB_R + 10) {
+        bombs.splice(i, 1); // reached the gun: no damage yet, but it blows up
+        // visible fiery GREEN blast at the hinge (gun hit), 3x blast size
+        explode(HINGE_X, HINGE_Y, 0.5, '#33ff00', FRAG_GREEN, 3);
+        score -= 500;         // a bomb reaching the gun costs 500 points
+        updateScore();
+        continue;
+      }
+      if (b.y > fx.height + 20 || b.x < -20 || b.x > fx.width + 20) {
+        bombs.splice(i, 1);
+      }
+    }
+
+    // game over trigger: the moment the score reaches -2000 the gun blows up
+    if (!gameOver && score <= GAME_OVER_SCORE) startGameOver();
+
+    // staggered gun blasts: blue -> green -> yellow -> red, GO_BLAST_GAP apart
+    if (gameOver && goBlastIdx < GO_BLASTS.length) {
+      goBlastTimer -= dt;
+      if (goBlastTimer <= 0) {
+        gunBlast(GO_BLASTS[goBlastIdx]);
+        goBlastTimer += GO_BLAST_GAP;
+        goBlastIdx++;
+      }
+    }
+
+    for (let i = trail.length - 1; i >= 0; i--) {
+      trail[i].life -= dt;
+      if (trail[i].life <= 0) trail.splice(i, 1);
+    }
+    for (let i = frags.length - 1; i >= 0; i--) {
+      const p = frags[i];
+      p.vy += (p.g !== undefined ? p.g : GRAVITY) * dt; // pulled down (gun
+                                                     // debris uses lighter gravity)
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      // shield bounce: while the dome is up, frags above the hinge must not
+      // pass through it - reflect their velocity off the outer surface
+      // (normal = radial from the hinge) with a little damping
+      if (fieldOn && p.y <= HINGE_Y) {
+        const dx = p.x - HINGE_X;
+        const dy = p.y - HINGE_Y;
+        const d = Math.hypot(dx, dy);
+        if (d > 0 && d < FIELD_R) {
+          const nx = dx / d, ny = dy / d;      // outward normal
+          const dot = p.vx * nx + p.vy * ny;   // inward radial speed
+          if (dot < 0) {                       // moving into the dome
+            p.vx = (p.vx - 2 * dot * nx) * 0.8;
+            p.vy = (p.vy - 2 * dot * ny) * 0.8;
+          }
+          p.x = HINGE_X + nx * FIELD_R;        // snap back onto the surface
+          p.y = HINGE_Y + ny * FIELD_R;
+        }
+      }
+      p.life -= dt;
+      if (p.life <= 0) frags.splice(i, 1);
+    }
+    for (let i = flashes.length - 1; i >= 0; i--) {
+      flashes[i].life -= dt;
+      if (flashes[i].life <= 0) flashes.splice(i, 1);
+    }
+    updateSaucers(dt);
+    for (let i = sparks.length - 1; i >= 0; i--) {
+      const p = sparks[i];
+      p.vy += SPARK_GRAVITY * dt; // slight downward pull
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.life -= dt;
+      if (p.life <= 0) sparks.splice(i, 1);
+    }
+
+    // draw
+    ctx.clearRect(0, 0, fx.width, fx.height);
+
+    if (saucerImg.complete && saucerImg.naturalWidth > 0) {
+      // saucers over the blue stage background, under trails/bullets
+      for (const s of saucers) {
+        if (s.alive) {
+          ctx.drawImage(saucerImg, s.x - SAUCER_W / 2, s.y - SAUCER_H / 2, SAUCER_W, SAUCER_H);
+        }
+      }
+    }
+
+    // bomb reload bars: a small progress bar under each living saucer,
+    // filling up as its bombTimer counts down to the next launch
+    for (const s of saucers) {
+      // bars only for active flying saucers (game-over finale: none)
+      if (!s.alive || (s.mode !== 'enter' && s.mode !== 'wander')) continue;
+      const bw = 30, bh = 3;                 // bar size
+      const bx = s.x - bw / 2;
+      const by = s.y + SAUCER_H / 2 + 4;     // just below the saucer image
+      const prog = Math.max(0, Math.min(1, 1 - s.bombTimer / s.bombInterval));
+      ctx.globalAlpha = 0.5;
+      ctx.fillStyle = '#000';
+      ctx.fillRect(bx, by, bw, bh);          // dark track
+      ctx.globalAlpha = 0.9;
+      ctx.fillStyle = 'red';
+      ctx.fillRect(bx, by, bw * prog, bh);   // red fill = reload progress
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = 'rgb(128,128,128)';  // gray outline around the bar
+      ctx.lineWidth = 1;
+      ctx.strokeRect(bx - 0.5, by - 0.5, bw + 1, bh + 1);
+    }
+
+    for (const b of bombs) { // bombs: 10 px red circles on their arc
+      ctx.fillStyle = 'red';
+      ctx.beginPath();
+      ctx.arc(b.x, b.y, BOMB_R, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Edge markers: a bomb that flew off the top (fast up-lob) is invisible
+    // but still flying. Pin a small red down-arrow to the top edge at the
+    // bomb's clamped x until gravity brings the bomb back on screen.
+    for (const b of bombs) {
+      if (b.y >= -BOMB_R) continue; // on screen: no marker needed
+      const ex = Math.max(8, Math.min(fx.width - 8, b.x));
+      ctx.fillStyle = 'red';
+      ctx.beginPath();
+      ctx.moveTo(ex - 6, 2);   // triangle tip pointing down into the stage
+      ctx.lineTo(ex + 6, 2);
+      ctx.lineTo(ex, 12);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // Force field: yellow arc dome above the gun while S is held
+    if (fieldOn) {
+      ctx.strokeStyle = 'yellow';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(HINGE_X, HINGE_Y, FIELD_R, Math.PI, Math.PI * 2); // upper half
+      ctx.stroke();
+    }
+
+    // Intercept indicator: a 7 px wide green cross at the exact point where
+    // a bullet fired from the hinge would meet each saucer,
+    // given the bullet's speed (base * charge multiplier, i.e. the shot you
+    // would fire right now) and the saucer's own speed and direction.
+    // Solved by iterating: predict saucer position after flight time t, then
+    // re-solve t from the hinge to that predicted point (twice converges).
+    ctx.strokeStyle = 'green';
+    ctx.lineWidth = 1;
+    for (const s of saucers) {
+      if (!s.alive || (s.mode !== 'enter' && s.mode !== 'wander')) continue; // no intercept marks in the finale
+      const sv = saucerSpeed();                       // saucer px/s
+      const bv = BULLET_SPEED * (1 + (SPEED_MULT - 1) * charge); // bullet px/s
+      let ix = s.x, iy = s.y;
+      for (let k = 0; k < 2; k++) {
+        const t = Math.hypot(ix - HINGE_X, iy - HINGE_Y) / bv; // flight time
+        ix = s.x + s.vx * sv * t;                      // saucer position at t
+        iy = s.y + s.vy * sv * t;
+      }
+      const r = 3.5; // arm length: cross is 7 px wide overall
+      ctx.beginPath();
+      ctx.moveTo(ix - r, iy);
+      ctx.lineTo(ix + r, iy);
+      ctx.moveTo(ix, iy - r);
+      ctx.lineTo(ix, iy + r);
+      ctx.stroke();
+    }
+
+
+    for (const t of trail) { // trail particles in the bullet's color, fading out
+      ctx.fillStyle = t.color;
+      ctx.globalAlpha = t.life / TRAIL_LIFE;
+      ctx.beginPath();
+      ctx.arc(t.x, t.y, 1.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    for (const p of frags) { // explosion particles: orange by default,
+                             // per-particle color for fiery bomb blasts
+      ctx.fillStyle = p.color || '#ff8c00';
+      ctx.globalAlpha = Math.max(Math.min(p.life, 1), 0);
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.r || 2, 0, Math.PI * 2); // huge gun debris: p.r
+      ctx.fill();
+    }
+
+    for (const p of sparks) { // saucer death: twinkle & shimmer in various colors, fading out
+      const t = Math.max(p.life / p.max, 0); // 1 -> 0 over this particle's lifetime
+      const fl = Math.sin(now / 1000 * p.twSpeed + p.twPhase); // -1..1 flicker
+      const hue = p.hue + 40 * fl;                     // hue shimmers around base
+      const light = 50 + 25 * fl;                      // brightness shimmers too
+      ctx.fillStyle = 'hsl(' + hue + ',100%,' + light + '%)';
+      ctx.globalAlpha = t * (0.6 + 0.4 * fl); // still fades with lifetime, twinkles on top
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.globalAlpha = 1;
+    // Shots above 30% charge drag a tracer line AFTER release: it starts
+    // behind the barrel (opposite the fire direction along the axis the shot
+    // was fired at), colored like the bullet and thicker with more charge,
+    // and follows the bullet in flight until it blows at its
+    // target. The fx canvas sits under the barrel image, so the line looks
+    // like it emerges from the gun.
+    for (const b of bullets) {
+      if (b.charge <= 0.3) continue; // no line below 30% charge
+      const a = (b.deg !== undefined ? b.deg : currentDeg) * Math.PI / 180;
+      const BACK = 35; // px the line starts behind the hinge
+      ctx.strokeStyle = b.color; // same color as the bullet
+      ctx.lineWidth = 5 * b.charge; // thicker the bigger the charge (1.5 px at 30% -> 5 px full)
+      ctx.globalAlpha = 0.85;
+      ctx.beginPath();
+      ctx.moveTo(HINGE_X + Math.cos(a) * BACK, HINGE_Y + Math.sin(a) * BACK);
+      ctx.lineTo(b.x, b.y); // the line chases the bullet itself
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+    for (const b of bullets) { // bullet, ~5 px circle, charge color
+      ctx.fillStyle = b.color;
+      ctx.beginPath();
+      ctx.arc(b.x, b.y, BULLET_R, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    for (const f of flashes) { // circle flash: white for shots, blue for saucer death
+      ctx.globalAlpha = Math.max(f.life / f.max, 0);
+      ctx.fillStyle = f.color || '#fff';
+      ctx.beginPath();
+      ctx.arc(f.x, f.y, f.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+</script>
+</body>
+</html>
