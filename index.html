@@ -729,6 +729,49 @@
     goBlastTimer = 0;
   }
 
+  // R after game over: full reset - the gun is rebuilt, the stage is
+  // cleared and a brand-new game starts from score 0.
+  function restartGame() {
+    gameOver = false;
+    gameoverDiv.style.display = 'none'; // hide the sign + restart hint
+    // rebuild the gun
+    barrel.style.display = '';
+    stand.style.display = '';
+    barrel.style.transform = 'rotate(' + (currentDeg - DEFAULT_DEG) + 'deg)';
+    stand.style.transform = '';
+    recoilStart = -1;
+    // stop everything in progress and reset the charge bar
+    bursting = false;
+    burstTimer = 0;
+    charging = false;
+    chargeLocked = false;
+    charge = 0;
+    chargeFill.style.width = '0%';
+    chargeFill.style.background = 'red';
+    fieldOn = false;
+    // fresh economy and score
+    money = MAX_MONEY;
+    score = 0;
+    updateScore();
+    // clear the stage: all projectiles and particles
+    bullets.length = 0;
+    trail.length = 0;
+    frags.length = 0;
+    flashes.length = 0;
+    sparks.length = 0;
+    bombs.length = 0;
+    // fresh wave: drop every saucer (landed or not) and reset kills;
+    // updateSaucers() grows the new wave automatically
+    saucers.length = 0;
+    saucerKills = 0;
+  }
+
+  window.addEventListener('keydown', (e) => {
+    if (e.code !== 'KeyR' || e.repeat) return;
+    if (!gameOver) return; // R only works after the gun has blown up
+    restartGame();
+  });
+
   let last = performance.now();
   function frame(now) {
     const dt = Math.min((now - last) / 1000, 0.05);
